@@ -1,133 +1,132 @@
-# Hotel Reservation System
+Hotel Reservation System
 
-You can register a customer, check which rooms are free for a date range, book it, and cancel it later. Bookings aren't confirmed right away: the API saves them as `PENDING` and hands them to RabbitMQ, and a consumer confirms them in the background.
+A hotel booking app I built for SENG315 / SENG451 (Homework II). Guests sign up, look at the rooms, search for rooms that are free on a date range, book one, and cancel it later. An admin can see every reservation and a log of the events that went through RabbitMQ.
+
+Bookings are not confirmed instantly. The API saves them as PENDING, publishes an event, and a consumer flips them to CONFIRMED in the background.
 
 Live site: https://hotel-reservationseng315.onrender.com/
-API docs (Swagger): https://hotel-reservationseng315.onrender.com/api
 
-> The site runs on Render's free tier, so it falls asleep when nobody's using it. The first request after a while can take 30 to 60 seconds. If the page looks stuck, give it a minute.
+The site is on Render's free tier, so it sleeps when nobody is using it. The first request after a break can take 30 to 60 seconds.
 
+Author: YOUR NAME, student ID YOUR_ID, section YOUR_SECTION, Group YOUR_GROUP
 
-## What it does
+What it does
+Register and log in (passwords hashed with scrypt, login gives a JWT valid for 8 hours)
+Browse rooms and see whether each one is booked right now
+Search which rooms are free between a check-in and check-out date
+Book a room. Two people cannot get the same room for overlapping dates
+See "my reservations" and cancel your own
+Admin page: all reservations, all customers, add rooms, and the event log written by the consumer
+How it's put together
+Layer	What I used	Role
+API	NestJS (REST)	Validates requests, checks the login token, returns JSON
+Messaging	RabbitMQ on CloudAMQP	Carries reservation.created and reservation.cancelled events
+Data	Prisma + PostgreSQL (Neon)	Customers, rooms, reservations, event log
 
-- Add and look up customers (emails have to be unique)
-- Check room availability for a check-in / check-out range
-- Create a reservation, which starts as `PENDING` and turns `CONFIRMED` once the consumer processes it
-- Cancel a reservation, which frees the room again
-- See a small list of notifications written by the message consumer
+What happens when someone books a room:
 
-## How it's put together
+The browser sends POST /reservations with the login token.
+The API validates the dates, then runs a check-and-insert inside a Serializable transaction. If another active booking overlaps, the answer is 409.
+The reservation is stored as PENDING and reservation.created is published to the reservation_events queue.
+The consumer receives it and moves the reservation from PENDING to CONFIRMED. It only touches PENDING rows, so a booking cancelled in the meantime is never brought back. It then writes a row to EventLog.
+The consumer acknowledges the message. If something fails, the message is rejected without requeueing, so one bad message cannot loop forever.
 
-There are three layers, and I tried to keep them separate:
+Cancelling sets the status to CANCELLED and publishes reservation.cancelled, which the consumer records in the event log. Availability itself is calculated from the reservation table, so the room is free again as soon as the cancel request finishes.
 
-| Layer | What I used | What it's for |
-|---|---|---|
-| API | NestJS (REST) | Takes requests, validates input, returns JSON |
-| Messaging | RabbitMQ (hosted on CloudAMQP) | Passes `reservation.created` and `reservation.cancelled` events |
-| Data | Prisma + PostgreSQL | Stores customers, rooms, reservations, notifications |
+The API and the consumer run in the same Nest process (a hybrid app), so it deploys as a single Render service without Docker.
 
-The flow for a booking:
+Running it locally
 
-1. The browser (or Postman) calls `POST /reservations`.
-2. The API checks the input and looks for overlapping bookings. If there's a clash it answers `409`.
-3. If the room is free, the reservation is saved as `PENDING` and an event goes onto the RabbitMQ queue.
-4. The consumer picks up the event, sets the reservation to `CONFIRMED`, and writes a notification row.
-5. The UI shows the new status the next time it loads the list.
+You need Node.js (24.9 or newer if you want the tests to run, because the Nest packages are ES modules), a PostgreSQL database, and a RabbitMQ URL. I used free Neon and CloudAMQP instances instead of Docker.
 
-The architecture diagram is in `docs/architecture.png`.
-
-## Running it locally
-
-You'll need Node 18 or newer, a PostgreSQL database, and a RabbitMQ URL. I didn't use Docker, so I pointed everything at free hosted services (Neon for Postgres, CloudAMQP for RabbitMQ). A local Postgres and a local RabbitMQ would work too.
-
-```bash
+bash
 git clone https://github.com/semavel/Hotel_ReservationSeng315.git
 cd Hotel_ReservationSeng315
 npm install
-cp .env.example .env
-```
 
-Open `.env` and fill in:
+Create a .env file (see .env.example):
 
-```
-DATABASE_URL="postgresql://user:password@host/dbname"
-RABBITMQ_URL="amqps://user:password@host/vhost"
-Port is filled in by render automatically once the site is live
-```
+DATABASE_URL=postgresql://user:pass@host:5432/dbname?sslmode=require
+RABBITMQ_URL=amqps://user:pass@host/vhost
+JWT_SECRET=any_long_random_string
+ADMIN_EMAIL=admin@example.com
+ADMIN_PASSWORD=choose_a_password
 
-Then set up the database and start the app:
+PORT defaults to 3000 (Render sets it by itself). The app refuses to start without JWT_SECRET. On startup it creates or updates the admin account from ADMIN_EMAIL and ADMIN_PASSWORD.
 
-```bash
-npx prisma migrate dev
-npx prisma db seed
+Then:
+
+bash
+npx prisma migrate deploy   # apply the migrations in prisma/migrations
+npm run seed                # inserts 6 rooms if the Room table is empty
 npm run start:dev
-```
 
-The UI is at http://localhost:3000 and Swagger is at http://localhost:3000/api.
+The site is at http://localhost:3000.
 
-## Endpoints
+To look at what is actually stored in the database, run npm run check-db. It prints the customers, rooms, reservations and the latest event log rows (never password hashes).
 
-| Method | Path | What it does |
-|---|---|---|
-| POST | `/customers` | Create a customer |
-| GET | `/customers`, `/customers/:id` | List customers or get one |
-| GET | `/rooms` | List rooms |
-| GET | `/availability?from=&to=&guests=` | Rooms that are free for those dates |
-| POST | `/reservations` | Book a room |
-| GET | `/reservations`, `/reservations/:id` | List reservations or get one |
-| PATCH | `/reservations/:id/cancel` | Cancel a reservation |
-| GET | `/notifications` | Messages written by the consumer |
+Endpoints
+Method	Path	Who	What it does
+POST	/auth/register	anyone	Create an account, returns a token
+POST	/auth/login	anyone	Log in, returns a token
+GET	/auth/me	logged in	Current user
+GET	/rooms	logged in	Rooms with booking state (no guest details)
+GET	/rooms/availability?checkIn=&checkOut=	logged in	Rooms free for those dates
+POST	/rooms	admin	Add a room
+POST	/reservations	logged in	Book a room (the guest comes from the token)
+GET	/reservations/mine	logged in	My reservations
+GET	/reservations/:id	owner or admin	One reservation
+PATCH	/reservations/:id/cancel	owner or admin	Cancel
+GET	/reservations	admin	All reservations
+GET	/customers	admin	All customers
+GET	/events	admin	Last 50 events from the consumer
 
-Example booking request:
+Send the token as Authorization: Bearer <token>.
 
-```json
+Example booking:
+
+json
 POST /reservations
 {
-  "customerId": 1,
   "roomId": 3,
   "checkIn": "2026-12-20",
   "checkOut": "2026-12-23"
 }
-```
 
-Errors you'll see on purpose: `400` for bad input (like a check-out before check-in), `404` for an unknown customer, room, or reservation, and `409` when the room is already booked for those dates.
+Responses you'll see: 400 for bad input or dates in the past, 401 when not logged in, 403 when touching someone else's reservation or an admin route, 404 for an unknown room or reservation, 409 when the room is already booked for those dates.
 
-## Project layout
-
-```
+Project layout
 src/
-  customers/       customer endpoints
-  rooms/           room listing and availability
-  reservations/    booking and cancelling, publishes the events
-  messaging/       RabbitMQ consumer
-  prisma/          Prisma service
+  main.ts                       starts the API and the RabbitMQ consumer
+  app.module.ts
+  auth.ts                       passwords, JWT, guards, login/register
+  reservations.ts               booking and cancelling, publishes events
+  customers-rooms.controller.ts customers, rooms, availability, events
+  messaging.ts                  RabbitMQ publisher
+  reservation.consumer.ts       RabbitMQ consumer
+  prisma.service.ts             Prisma connection
+  dto.ts, dates.ts              input validation
 prisma/
-  schema.prisma    data model
-  migrations/      migration history
-  seed.ts          sample rooms and customers
-public/            the plain HTML/JS user interface
-test/              e2e tests
-docs/              diagram, screenshots, Postman collection
-```
+  schema.prisma                 data model
+  migrations/                   migration history
+scripts/                        seed.js, check-db.js
+public/                         HTML/CSS/JS user interface
+test/                           API tests
+Tests
+bash
+npm test          # consumer, reservation and auth tests
+npm run test:e2e  # REST API tests
 
-## Tests
+Prisma and RabbitMQ are mocked in these tests. They cover login rules, admin-only routes, double booking (409), past dates (400), cancelling someone else's reservation (403), and the consumer confirming and acknowledging events.
 
-```bash
-npm test          # unit tests
-npm run test:e2e  # API tests
-```
+Things I'd improve with more time
+Retry or an outbox for events, so a booking can't stay PENDING if RabbitMQ is down at the wrong moment
+A dead-letter queue to inspect rejected messages
+Rate limiting on login
+Price as a decimal type, and a total price for the whole stay
+A calendar view for picking dates
+Notes
 
-They cover creating a reservation, rejecting bad dates, double booking, cancelling something that doesn't exist, and the consumer updating a reservation's status.
+The user interface is built on the free "Sogo" Bootstrap hotel template from ThemeWagon (https://themewagon.com/themes/free-bootstrap-4-html5-responsive-hotel-website-template-sogo/), connected to my own API. I used AI tools for parts of the project, as the assignment allows, and I went through each layer myself.
 
-## Things I'd improve with more time
-
-- Real authentication, since right now anyone can book as any customer
-- Retry handling and a dead-letter queue for events that fail
-- Payments and pricing for the full stay
-- A nicer UI, with a calendar view instead of two date boxes
-
-## Notes
-
-I used AI tools for parts of this project, as the assignment allows and the UI is taken from https://themewagon.com/themes/free-bootstrap-4-html5-responsive-hotel-website-template-sogo/
-
-Documentation I relied on: the NestJS docs (microservices / RabbitMQ), Prisma docs, RabbitMQ tutorials, and the CloudAMQP and Render guides.
+Documentation I relied on: the NestJS docs (microservices / RabbitMQ), Prisma docs, RabbitMQ tutorials, and the CloudAMQP, Neon and Render guides.

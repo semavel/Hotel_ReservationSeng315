@@ -1,14 +1,12 @@
 Hotel Reservation System
 
-A hotel booking app I built for SENG315 / SENG451 (Homework II). Guests sign up, look at the rooms, search for rooms that are free on a date range, book one, and cancel it later. An admin can see every reservation and a log of the events that went through RabbitMQ.
+Guests sign up, look at the rooms, search for rooms that are free on a date range, book one, and cancel it later. An admin can see every reservation and a log of the events that went through RabbitMQ.
 
 Bookings are not confirmed instantly. The API saves them as PENDING, publishes an event, and a consumer flips them to CONFIRMED in the background.
 
 Live site: https://hotel-reservationseng315.onrender.com/
 
 The site is on Render's free tier, so it sleeps when nobody is using it. The first request after a break can take 30 to 60 seconds.
-
-Author: YOUR NAME, student ID YOUR_ID, section YOUR_SECTION, Group YOUR_GROUP
 
 What it does
 Register and log in (passwords hashed with scrypt, login gives a JWT valid for 8 hours)

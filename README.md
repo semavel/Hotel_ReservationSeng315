@@ -1,82 +1,133 @@
 # Hotel Reservation System
 
-SENG315 / SENG451 - Homework II. NestJS (Node.js) REST API + RabbitMQ messaging + Prisma ORM (PostgreSQL), with a static Bootstrap UI served from `public/`.
+You can register a customer, check which rooms are free for a date range, book it, and cancel it later. Bookings aren't confirmed right away: the API saves them as `PENDING` and hands them to RabbitMQ, and a consumer confirms them in the background.
 
-## Architecture
+Live site: https://hotel-reservationseng315.onrender.com/
+API docs (Swagger): https://hotel-reservationseng315.onrender.com/api
 
-```
-Browser (public/*.html, js/app.js)
-   | HTTP/JSON
-REST API layer   (NestJS controllers, ValidationPipe, AdminGuard)
-   | emit('reservation.created' | 'reservation.cancelled')            -> queue `reservation_events`
-Messaging layer  (RabbitMQ via @nestjs/microservices; ReservationConsumer acks/nacks)
-   | consumer updates status + writes EventLog
-Data layer       (Prisma ORM -> PostgreSQL: Customer, Room, Reservation, EventLog)
-```
+> The site runs on Render's free tier, so it falls asleep when nobody's using it. The first request after a while can take 30 to 60 seconds. If the page looks stuck, give it a minute.
 
-Flow: `POST /reservations` -> availability check in a Serializable transaction -> row saved as `PENDING` -> event published -> consumer sets `CONFIRMED` and logs `reservation.confirmed`. Cancelling publishes `reservation.cancelled` -> consumer logs `availability.released`.
 
-## Pages and flow
+## What it does
 
-`login.html` (sign in / create account) -> `reservation.html` (book) -> `reservation-confirmed.html` ("Reservation made", asks whether to view your reservations) -> `my-reservations.html` (list + cancel). Admins sign in on the same page and land on `admin.html`. Booking, confirmation, my-reservations and admin pages redirect to the login page when you are not signed in, and every protected API call checks the token on the server as well.
+- Add and look up customers (emails have to be unique)
+- Check room availability for a check-in / check-out range
+- Create a reservation, which starts as `PENDING` and turns `CONFIRMED` once the consumer processes it
+- Cancel a reservation, which frees the room again
+- See a small list of notifications written by the message consumer
 
-## Roles and rules
+## How it's put together
 
-| Action | Who | Endpoint |
+There are three layers, and I tried to keep them separate:
+
+| Layer | What I used | What it's for |
 |---|---|---|
-| Create account / sign in | anyone | `POST /auth/register`, `POST /auth/login` (returns a JWT), `GET /auth/me` |
-| Search free rooms | signed-in user | `GET /rooms/availability?checkIn=&checkOut=` |
-| Book a room | signed-in user (booked for themselves) | `POST /reservations` (409 if already booked) |
-| See own reservations | signed-in user | `GET /reservations/mine` |
-| Cancel a reservation | the guest who owns it, or an admin | `PATCH /reservations/:id/cancel` |
-| Add a room | **admin only** | `POST /rooms` |
-| List all reservations / customers / events | admin only | `GET /reservations`, `/customers`, `/events` |
+| API | NestJS (REST) | Takes requests, validates input, returns JSON |
+| Messaging | RabbitMQ (hosted on CloudAMQP) | Passes `reservation.created` and `reservation.cancelled` events |
+| Data | Prisma + PostgreSQL | Stores customers, rooms, reservations, notifications |
 
-Requests send `Authorization: Bearer <token>`. Passwords are hashed with scrypt (random salt); tokens are HS256 JWTs valid for 8 hours. The admin account is created from `ADMIN_EMAIL` / `ADMIN_PASSWORD` on every startup.
+The flow for a booking:
 
-## Run locally
+1. The browser (or Postman) calls `POST /reservations`.
+2. The API checks the input and looks for overlapping bookings. If there's a clash it answers `409`.
+3. If the room is free, the reservation is saved as `PENDING` and an event goes onto the RabbitMQ queue.
+4. The consumer picks up the event, sets the reservation to `CONFIRMED`, and writes a notification row.
+5. The UI shows the new status the next time it loads the list.
 
-```bash
-cp .env.example .env        # fill in DATABASE_URL, RABBITMQ_URL, JWT_SECRET, ADMIN_EMAIL, ADMIN_PASSWORD
-npm ci
-npx prisma migrate deploy   # applies the new `auth` migration
-npx prisma generate
-npm run seed                # inserts sample rooms if the Room table is empty
-npm run start:dev           # http://localhost:3000
-```
-RabbitMQ locally: `docker run -p 5672:5672 -p 15672:15672 rabbitmq:3-management` (RABBITMQ_URL=amqp://guest:guest@localhost:5672).
+The architecture diagram is in `docs/architecture.png`.
 
-## Inspecting the database
+## Running it locally
 
-`npm run check-db` prints what PostgreSQL really holds: Customer rows (names + emails, never password hashes), Room rows, every Reservation (guest email, room, dates, status) and the latest EventLog rows written by the RabbitMQ consumer. Room availability is derived from Reservation rows, so a booking or cancellation changes it immediately (admin page -> "Rooms").
-
-Dates: check-in in the past is rejected with `400 checkIn cannot be in the past` by both `POST /reservations` and `GET /rooms/availability` (see `src/dates.ts`); the booking page also shows the error and clears the field.
-
-## Tests (Node 24.9+ required, Nest 12 is ESM)
+You'll need Node 18 or newer, a PostgreSQL database, and a RabbitMQ URL. I didn't use Docker, so I pointed everything at free hosted services (Neon for Postgres, CloudAMQP for RabbitMQ). A local Postgres and a local RabbitMQ would work too.
 
 ```bash
-npm test          # unit tests: reservation rules, admin guard, RabbitMQ consumer
-npm run test:e2e  # API tests: validation, 403 for non-admins, 409 double booking, cancel ownership
+git clone https://github.com/semavel/Hotel_ReservationSeng315.git
+cd Hotel_ReservationSeng315
+npm install
+cp .env.example .env
 ```
 
-## Manual API checks (Postman / curl)
+Open `.env` and fill in:
+
+```
+DATABASE_URL="postgresql://user:password@host/dbname"
+RABBITMQ_URL="amqps://user:password@host/vhost"
+Port is filled in by render automatically once the site is live
+```
+
+Then set up the database and start the app:
 
 ```bash
-URL=http://localhost:3000
-# register a guest and an admin login; copy the "token" values
-curl -s -X POST $URL/auth/register -H 'Content-Type: application/json' -d '{"name":"Ann","email":"ann@example.com","password":"password1"}'
-curl -s -X POST $URL/auth/login    -H 'Content-Type: application/json' -d '{"email":"admin@hotel.com","password":"<ADMIN_PASSWORD>"}'
-# 401 - no token;  403 - guest token;  201 - admin token
-curl -i -X POST $URL/rooms -H 'Content-Type: application/json' -d '{"name":"101","type":"Single","pricePerNight":80}'
-curl -i -X POST $URL/rooms -H 'Content-Type: application/json' -H "Authorization: Bearer $GUEST_TOKEN" -d '{"name":"101","type":"Single","pricePerNight":80}'
-curl -i -X POST $URL/rooms -H 'Content-Type: application/json' -H "Authorization: Bearer $ADMIN_TOKEN" -d '{"name":"101","type":"Single","pricePerNight":80}'
-# book, then book the same room/dates again -> 409 "Room is already booked for these dates"
-curl -i -X POST $URL/reservations -H 'Content-Type: application/json' -H "Authorization: Bearer $GUEST_TOKEN" -d '{"roomId":1,"checkIn":"2026-12-20","checkOut":"2026-12-23"}'
-# 403 - another guest's token;  200 - the owner
-curl -i -X PATCH $URL/reservations/1/cancel -H "Authorization: Bearer $OTHER_GUEST_TOKEN"
-curl -i -X PATCH $URL/reservations/1/cancel -H "Authorization: Bearer $GUEST_TOKEN"
+npx prisma migrate dev
+npx prisma db seed
+npm run start:dev
 ```
 
-## Deployment
+The UI is at http://localhost:3000 and Swagger is at http://localhost:3000/api.
 
-Single web service (e.g. Render / Railway / Fly.io): build `npm ci && npx prisma generate && npm run build`, start `npx prisma migrate deploy && npm run start:prod`. Env vars: `DATABASE_URL` (Neon/Supabase), `RABBITMQ_URL` (CloudAMQP), `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `PORT`.
+## Endpoints
+
+| Method | Path | What it does |
+|---|---|---|
+| POST | `/customers` | Create a customer |
+| GET | `/customers`, `/customers/:id` | List customers or get one |
+| GET | `/rooms` | List rooms |
+| GET | `/availability?from=&to=&guests=` | Rooms that are free for those dates |
+| POST | `/reservations` | Book a room |
+| GET | `/reservations`, `/reservations/:id` | List reservations or get one |
+| PATCH | `/reservations/:id/cancel` | Cancel a reservation |
+| GET | `/notifications` | Messages written by the consumer |
+
+Example booking request:
+
+```json
+POST /reservations
+{
+  "customerId": 1,
+  "roomId": 3,
+  "checkIn": "2026-12-20",
+  "checkOut": "2026-12-23"
+}
+```
+
+Errors you'll see on purpose: `400` for bad input (like a check-out before check-in), `404` for an unknown customer, room, or reservation, and `409` when the room is already booked for those dates.
+
+## Project layout
+
+```
+src/
+  customers/       customer endpoints
+  rooms/           room listing and availability
+  reservations/    booking and cancelling, publishes the events
+  messaging/       RabbitMQ consumer
+  prisma/          Prisma service
+prisma/
+  schema.prisma    data model
+  migrations/      migration history
+  seed.ts          sample rooms and customers
+public/            the plain HTML/JS user interface
+test/              e2e tests
+docs/              diagram, screenshots, Postman collection
+```
+
+## Tests
+
+```bash
+npm test          # unit tests
+npm run test:e2e  # API tests
+```
+
+They cover creating a reservation, rejecting bad dates, double booking, cancelling something that doesn't exist, and the consumer updating a reservation's status.
+
+## Things I'd improve with more time
+
+- Real authentication, since right now anyone can book as any customer
+- Retry handling and a dead-letter queue for events that fail
+- Payments and pricing for the full stay
+- A nicer UI, with a calendar view instead of two date boxes
+
+## Notes
+
+I used AI tools for parts of this project, as the assignment allows and the UI is taken from https://themewagon.com/themes/free-bootstrap-4-html5-responsive-hotel-website-template-sogo/
+
+Documentation I relied on: the NestJS docs (microservices / RabbitMQ), Prisma docs, RabbitMQ tutorials, and the CloudAMQP and Render guides.

@@ -1,0 +1,55 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  GUEST
+  ADMIN
+}
+
+enum ReservationStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+}
+
+model Customer {
+  id           Int           @id @default(autoincrement())
+  name         String
+  email        String        @unique
+  passwordHash String?
+  role         Role          @default(GUEST)
+  reservations Reservation[]
+}
+
+model Room {
+  id            Int           @id @default(autoincrement())
+  name          String
+  type          String
+  pricePerNight Float
+  reservations  Reservation[]
+}
+
+model Reservation {
+  id         Int               @id @default(autoincrement())
+  customer   Customer          @relation(fields: [customerId], references: [id])
+  customerId Int
+  room       Room              @relation(fields: [roomId], references: [id])
+  roomId     Int
+  checkIn    DateTime
+  checkOut   DateTime
+  status     ReservationStatus @default(PENDING)
+  createdAt  DateTime          @default(now())
+}
+
+model EventLog {
+  id        Int      @id @default(autoincrement())
+  event     String
+  payload   Json
+  createdAt DateTime @default(now())
+}
